@@ -1,4 +1,5 @@
 import { pool } from "@/lib/db";
+import { LATENCY } from "@/lib/latency";
 
 export const RANGES = {
   "1h": { label: "Last hour", window: "1 hour", bucket: "1 minute" },
@@ -94,4 +95,175 @@ export async function getRecentThreats(range: RangeKey) {
     decision: string | null; http_method: string | null; path: string | null;
     processing_ms: number; anomaly_score: number | null;
   }[];
+}
+
+export const PAGE_SIZE = 25;
+
+export async function getTypes() {
+  const { rows } = await pool.query(
+    "SELECT code, label FROM request_types ORDER BY severity DESC, code"
+  );
+  return rows as { code: string; label: string }[];
+}
+
+export async function getEvents(f: {
+  range: RangeKey;
+  type?: string;
+  decision?: string;
+  page: number;
+}) {
+  const params: unknown[] = [RANGES[f.range].window];
+  const where = ["occurred_at >= now() - $1::interval"];
+
+  if (f.type) {
+    params.push(f.type);
+    where.push(`type_code = $${params.length}`);
+  }
+  if (f.decision) {
+    params.push(f.decision);
+    where.push(`decision = $${params.length}::request_decision`);
+  }
+  const whereSql = where.join(" AND ");
+
+  const count = await pool.query(
+    `SELECT count(*)::int AS n FROM events_enriched WHERE ${whereSql}`,
+    params
+  );
+  const total: number = count.rows[0].n;
+
+  const limitIdx = params.length + 1;
+  const { rows } = await pool.query(
+    `SELECT id, occurred_at, type_code, type_label, decision,
+            http_method, path, processing_ms, anomaly_score
+     FROM events_enriched
+     WHERE ${whereSql}
+     ORDER BY occurred_at DESC, id DESC
+     LIMIT $${limitIdx} OFFSET $${limitIdx + 1}`,
+    [...params, PAGE_SIZE, (f.page - 1) * PAGE_SIZE]
+  );
+
+  return {
+    total,
+    rows: rows as {
+      id: number; occurred_at: Date; type_code: string; type_label: string;
+      decision: string | null; http_method: string | null; path: string | null;
+      processing_ms: number; anomaly_score: number | null;
+    }[],
+  };
+}
+
+export type Alert = { level: "critical" | "warning"; title: string; detail: string };
+
+// Slow/critical thresholds come from lib/latency.ts
+export const ALERT_RULES = {
+  windowMinutes: 15,
+  spikeFactor: 3,
+  spikeMinBlocked: 10,
+  silentMinutes: 5,
+  // latency degradation
+  degradeWindowMinutes: 5,
+  degradeMinRequests: 10,
+  degradeWarnShare: 0.3, // 30% of requests slow or worse -> warning
+  degradeFailShare: 0.5, // 50% of requests critical -> failure
+  recentCount: 20, // "quick succession": the most recent N requests...
+  recentCriticalCount: 10, // ...of which this many are critical -> failure
+};
+
+export async function getAlerts(): Promise<Alert[]> {
+  const w = ALERT_RULES.windowMinutes;
+
+  const [traffic, latency] = await Promise.all([
+    pool.query(
+      `WITH w AS (SELECT $1::interval AS span)
+       SELECT
+         count(*) FILTER (WHERE occurred_at >= now() - span AND decision = 'block')::int AS blocked_now,
+         count(*) FILTER (WHERE occurred_at <  now() - span AND decision = 'block')::int AS blocked_prev,
+         coalesce(extract(epoch FROM now() - max(occurred_at)), 1e9)::float AS seconds_since_last
+       FROM request_events, w
+       WHERE occurred_at >= now() - 2 * span`,
+      [`${w} minutes`]
+    ),
+    pool.query(
+      `WITH recent AS (
+         SELECT processing_ms FROM request_events
+         WHERE occurred_at >= now() - $4::interval
+         ORDER BY occurred_at DESC LIMIT $1
+       ),
+       win AS (
+         SELECT count(*)::int AS n,
+                count(*) FILTER (WHERE processing_ms >= $2)::int AS slow,
+                count(*) FILTER (WHERE processing_ms >= $3)::int AS critical
+         FROM request_events
+         WHERE occurred_at >= now() - $4::interval
+       )
+       SELECT (SELECT count(*) FROM recent)::int AS recent_n,
+              (SELECT count(*) FROM recent WHERE processing_ms >= $3)::int AS recent_critical,
+              win.n, win.slow, win.critical
+       FROM win`,
+      [
+        ALERT_RULES.recentCount,
+        LATENCY.normalMs,
+        LATENCY.slowMs,
+        `${ALERT_RULES.degradeWindowMinutes} minutes`,
+      ]
+    ),
+  ]);
+
+  const t = traffic.rows[0] as {
+    blocked_now: number; blocked_prev: number; seconds_since_last: number;
+  };
+  const L = latency.rows[0] as {
+    recent_n: number; recent_critical: number; n: number; slow: number; critical: number;
+  };
+  const alerts: Alert[] = [];
+
+  // 1. Engine silent
+  if (t.seconds_since_last > ALERT_RULES.silentMinutes * 60) {
+    alerts.push({
+      level: "critical",
+      title: "Detection engine silent.",
+      detail:
+        t.seconds_since_last > 1e8
+          ? `No events received in the last ${w * 2} minutes.`
+          : `No events received for ${Math.floor(t.seconds_since_last / 60)} minutes.`,
+    });
+  }
+
+  // 2. Blocked-request spike
+  if (
+    t.blocked_now >= ALERT_RULES.spikeMinBlocked &&
+    t.blocked_now >= ALERT_RULES.spikeFactor * Math.max(t.blocked_prev, 1)
+  ) {
+    alerts.push({
+      level: "critical",
+      title: "Blocked-request spike.",
+      detail: `${t.blocked_now} blocked in the last ${w} minutes (previous ${w} minutes: ${t.blocked_prev}).`,
+    });
+  }
+
+  // 3. Latency degradation
+  const share = (x: number) => (L.n ? x / L.n : 0);
+  const enough = L.n >= ALERT_RULES.degradeMinRequests;
+  const quick =
+    L.recent_n >= ALERT_RULES.recentCount &&
+    L.recent_critical >= ALERT_RULES.recentCriticalCount;
+  const failing = enough && share(L.critical) >= ALERT_RULES.degradeFailShare;
+
+  if (quick || failing) {
+    alerts.push({
+      level: "critical",
+      title: "Possible detection-engine failure.",
+      detail: quick
+        ? `${L.recent_critical} of the last ${L.recent_n} requests took ${LATENCY.slowMs} ms or more.`
+        : `${Math.round(share(L.critical) * 100)}% of requests in the last ${ALERT_RULES.degradeWindowMinutes} minutes took ${LATENCY.slowMs} ms or more.`,
+    });
+  } else if (enough && share(L.slow) >= ALERT_RULES.degradeWarnShare) {
+    alerts.push({
+      level: "warning",
+      title: "Detection is slowing down.",
+      detail: `${Math.round(share(L.slow) * 100)}% of requests in the last ${ALERT_RULES.degradeWindowMinutes} minutes took ${LATENCY.normalMs} ms or more.`,
+    });
+  }
+
+  return alerts;
 }

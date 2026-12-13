@@ -22,7 +22,7 @@ export default function LoginPage() {
 
         <label className="block text-sm">
           Username
-          <input name="username" autoComplete="username" required className={input} />
+          <input name="username" defaultValue={state?.username} autoComplete="username" required className={input} />
         </label>
 
         <label className="block text-sm">
