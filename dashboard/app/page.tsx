@@ -1,5 +1,7 @@
 import Link from "next/link";
 import AutoRefresh from "@/components/AutoRefresh";
+import { logout } from "@/app/login/actions";
+import { requireAdmin } from "@/lib/session";
 import { LatencyChart, TrafficChart } from "@/components/Charts";
 import { Badge, Card, KpiCard } from "@/components/ui";
 import {
@@ -12,6 +14,9 @@ export default async function Home({
 }: {
   searchParams: Promise<{ range?: string }>;
 }) {
+  const session = await requireAdmin();
+
+
   const range = parseRange((await searchParams).range);
 
   const [kpi, traffic, latency, types, threats] = await Promise.all([
@@ -40,22 +45,30 @@ export default async function Home({
               Live, refreshes every 5 s
             </p>
           </div>
-          <nav className="flex gap-1 rounded-lg border border-zinc-200 p-1 text-sm dark:border-zinc-800">
-            {Object.entries(RANGES).map(([key, r]) => (
-              <Link
-                key={key}
-                href={`/?range=${key}`}
-                title={r.label}
-                className={`rounded-md px-3 py-1 ${
-                  key === range
-                    ? "bg-zinc-900 text-white dark:bg-white dark:text-black"
-                    : "text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-900"
-                }`}
-              >
-                {key}
-              </Link>
-            ))}
-          </nav>
+          <div className="flex items-center gap-3">
+            <nav className="flex gap-1 rounded-lg border border-zinc-200 p-1 text-sm dark:border-zinc-800">
+              {Object.entries(RANGES).map(([key, r]) => (
+                <Link
+                  key={key}
+                  href={`/?range=${key}`}
+                  title={r.label}
+                  className={`rounded-md px-3 py-1 ${
+                    key === range
+                      ? "bg-zinc-900 text-white dark:bg-white dark:text-black"
+                      : "text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-900"
+                  }`}
+                >
+                  {key}
+                </Link>
+              ))}
+            </nav>
+
+            <form action={logout}>
+              <button className="rounded-md border border-zinc-200 px-3 py-1 text-sm text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900">
+                Sign out ({session.username})
+              </button>
+            </form>
+          </div>
         </div>
       </header>
 
