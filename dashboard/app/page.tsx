@@ -1,59 +1,163 @@
-import { pool } from "@/lib/db";
+import Link from "next/link";
+import AutoRefresh from "@/components/AutoRefresh";
+import { LatencyChart, TrafficChart } from "@/components/Charts";
+import { Badge, Card, KpiCard } from "@/components/ui";
+import {
+  RANGES, getKpis, getLatencySeries, getRecentThreats,
+  getTrafficSeries, getTypeBreakdown, parseRange,
+} from "@/lib/queries";
 
-export const dynamic = "force-dynamic";
+export default async function Home({
+  searchParams,
+}: {
+  searchParams: Promise<{ range?: string }>;
+}) {
+  const range = parseRange((await searchParams).range);
 
-export default async function Home() {
-  const stats = await pool.query(`
-    SELECT count(*)::int AS total,
-           count(*) FILTER (WHERE decision = 'block')::int AS blocked,
-           round(avg(processing_ms)::numeric, 2)::float AS avg_ms
-    FROM request_events
-  `);
-  const recent = await pool.query(`
-    SELECT id, occurred_at, request_type, processing_ms, decision
-    FROM request_events ORDER BY occurred_at DESC LIMIT 20
-  `);
-  const s = stats.rows[0];
+  const [kpi, traffic, latency, types, threats] = await Promise.all([
+    getKpis(range),
+    getTrafficSeries(range),
+    getLatencySeries(range),
+    getTypeBreakdown(range),
+    getRecentThreats(range),
+  ]);
+
+  const delta =
+    kpi.prev_total > 0 ? ((kpi.total - kpi.prev_total) / kpi.prev_total) * 100 : null;
+  const blockRate = kpi.total ? (kpi.blocked / kpi.total) * 100 : 0;
+  const max = Math.max(...types.map((t) => t.n), 1);
 
   return (
-    <main className="mx-auto max-w-4xl p-8">
-      <h1 className="mb-6 text-2xl font-bold">WAF Admin Dashboard</h1>
+    <div className="min-h-screen bg-zinc-50 text-zinc-900 dark:bg-black dark:text-zinc-100">
+      <AutoRefresh seconds={5} />
 
-      <div className="mb-8 grid grid-cols-3 gap-4">
-        <Card label="Total requests" value={s.total} />
-        <Card label="Blocked" value={s.blocked} />
-        <Card label="Avg detection time" value={`${s.avg_ms ?? 0} ms`} />
-      </div>
+      <header className="border-b border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950">
+        <div className="mx-auto flex max-w-7xl items-center justify-between px-6 py-4">
+          <div>
+            <h1 className="text-lg font-semibold">Smart WAF Admin</h1>
+            <p className="flex items-center gap-2 text-xs text-zinc-500">
+              <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-500" />
+              Live, refreshes every 5 s
+            </p>
+          </div>
+          <nav className="flex gap-1 rounded-lg border border-zinc-200 p-1 text-sm dark:border-zinc-800">
+            {Object.entries(RANGES).map(([key, r]) => (
+              <Link
+                key={key}
+                href={`/?range=${key}`}
+                title={r.label}
+                className={`rounded-md px-3 py-1 ${
+                  key === range
+                    ? "bg-zinc-900 text-white dark:bg-white dark:text-black"
+                    : "text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-900"
+                }`}
+              >
+                {key}
+              </Link>
+            ))}
+          </nav>
+        </div>
+      </header>
 
-      <table className="w-full text-left text-sm">
-        <thead>
-          <tr className="border-b">
-            <th className="py-2">Time</th>
-            <th>Type</th>
-            <th>Detection (ms)</th>
-            <th>Decision</th>
-          </tr>
-        </thead>
-        <tbody>
-          {recent.rows.map((r) => (
-            <tr key={r.id} className="border-b">
-              <td className="py-2">{new Date(r.occurred_at).toLocaleString()}</td>
-              <td>{r.request_type}</td>
-              <td>{r.processing_ms}</td>
-              <td>{r.decision ?? "-"}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </main>
-  );
-}
+      <main className="mx-auto max-w-7xl space-y-6 px-6 py-8">
+        <section className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+          <KpiCard
+            label="Total requests"
+            value={kpi.total.toLocaleString()}
+            hint={
+              delta === null
+                ? "no previous period"
+                : `${delta >= 0 ? "+" : ""}${delta.toFixed(1)}% vs previous period`
+            }
+          />
+          <KpiCard
+            label="Blocked"
+            value={kpi.blocked.toLocaleString()}
+            hint={`${blockRate.toFixed(1)}% of traffic`}
+            tone="danger"
+          />
+          <KpiCard
+            label="Avg detection time"
+            value={`${kpi.avg_ms.toFixed(1)} ms`}
+            hint="detection engine only"
+          />
+          <KpiCard
+            label="p95 detection time"
+            value={`${kpi.p95_ms.toFixed(1)} ms`}
+            hint="95% of requests are faster"
+          />
+        </section>
 
-function Card({ label, value }: { label: string; value: string | number }) {
-  return (
-    <div className="rounded-lg border p-4">
-      <div className="text-xs text-gray-500">{label}</div>
-      <div className="text-2xl font-semibold">{value}</div>
+        <section className="grid gap-4 lg:grid-cols-2">
+          <Card title="Traffic over time">
+            <TrafficChart data={traffic} />
+          </Card>
+          <Card title="Detection latency (ms)">
+            <LatencyChart data={latency} />
+          </Card>
+        </section>
+
+        <section className="grid gap-4 lg:grid-cols-3">
+          <Card title="Requests by type">
+            <div className="space-y-3">
+              {types.map((t) => (
+                <div key={t.type_code} className="text-sm">
+                  <div className="mb-1 flex justify-between">
+                    <span>{t.type_label}</span>
+                    <span className="text-zinc-500">{t.n.toLocaleString()}</span>
+                  </div>
+                  <div className="h-2 rounded bg-zinc-100 dark:bg-zinc-900">
+                    <div
+                      className="h-2 rounded bg-blue-500"
+                      style={{ width: `${(t.n / max) * 100}%` }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          </Card>
+
+          <div className="lg:col-span-2">
+            <Card title="Recent threats">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-sm">
+                  <thead className="text-xs uppercase text-zinc-500">
+                    <tr>
+                      <th className="pb-2">Time</th>
+                      <th className="pb-2">Type</th>
+                      <th className="pb-2">Decision</th>
+                      <th className="pb-2">Request</th>
+                      <th className="pb-2 text-right">Detection</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-100 dark:divide-zinc-900">
+                    {threats.map((r) => (
+                      <tr key={r.id}>
+                        <td className="py-2 whitespace-nowrap">{r.occurred_at.toLocaleString()}</td>
+                        <td><Badge kind={r.type_code}>{r.type_label}</Badge></td>
+                        <td>
+                          {r.decision ? <Badge kind={r.decision}>{r.decision}</Badge> : "-"}
+                        </td>
+                        <td className="font-mono text-xs">
+                          {r.http_method ?? ""} {r.path ?? ""}
+                        </td>
+                        <td className="text-right">{r.processing_ms.toFixed(1)} ms</td>
+                      </tr>
+                    ))}
+                    {threats.length === 0 && (
+                      <tr>
+                        <td colSpan={5} className="py-6 text-center text-zinc-500">
+                          No threats in this period
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </Card>
+          </div>
+        </section>
+      </main>
     </div>
   );
 }
