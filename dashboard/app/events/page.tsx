@@ -1,12 +1,14 @@
 import Link from "next/link";
 import Header from "@/components/Header";
-import { Badge, Card } from "@/components/ui";
+import { Badge, Card, LatencyLegend, LatencyPill } from "@/components/ui";
 import { PAGE_SIZE, RANGES, getEvents, getTypes, parseRange } from "@/lib/queries";
 import { requireAdmin } from "@/lib/session";
 
 const DECISIONS = ["allow", "block", "monitor"];
 const select =
   "mt-1 block rounded-md border border-zinc-300 bg-transparent px-3 py-1.5 text-sm dark:border-zinc-700";
+const downloadBtn =
+  "rounded-md border border-zinc-300 px-3 py-1.5 text-sm hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-900";
 
 type Search = { range?: string; type?: string; decision?: string; page?: string };
 
@@ -35,6 +37,13 @@ export default async function EventsPage({
     const merged: Search = { range, type, decision, page: String(page), ...over };
     for (const [k, v] of Object.entries(merged)) if (v) q.set(k, v);
     return `/events?${q.toString()}`;
+  };
+
+  const exportHref = (format: "csv" | "json") => {
+    const q = new URLSearchParams({ format, range });
+    if (type) q.set("type", type);
+    if (decision) q.set("decision", decision);
+    return `/api/export?${q.toString()}`;
   };
 
   const pagerBtn = "rounded-md border border-zinc-200 px-3 py-1 text-sm dark:border-zinc-800";
@@ -78,7 +87,18 @@ export default async function EventsPage({
           <Link href="/events" className="py-1.5 text-sm text-zinc-500 underline">
             Reset
           </Link>
+
+          <span className="ml-auto flex gap-2">
+            <a href={exportHref("csv")} className={downloadBtn}>
+              Download CSV
+            </a>
+            <a href={exportHref("json")} className={downloadBtn}>
+              Download JSON
+            </a>
+          </span>
         </form>
+
+        <LatencyLegend />
 
         <Card>
           <div className="overflow-x-auto">
@@ -102,7 +122,7 @@ export default async function EventsPage({
                     <td className="font-mono text-xs">
                       {r.http_method ?? ""} {r.path ?? ""}
                     </td>
-                    <td className="text-right">{r.processing_ms.toFixed(1)} ms</td>
+                    <td className="text-right"><LatencyPill ms={r.processing_ms} /></td>
                     <td className="text-right">{r.anomaly_score?.toFixed(2) ?? "-"}</td>
                   </tr>
                 ))}

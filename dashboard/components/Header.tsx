@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { logout } from "@/app/login/actions";
 
-type Active = "overview" | "events";
+type Active = "overview" | "events" | "analytics";
 
 export default function Header({ username, active }: { username: string; active: Active }) {
   const tab = (href: string, label: string, key: Active) => (
@@ -31,6 +31,7 @@ export default function Header({ username, active }: { username: string; active:
           <nav className="flex gap-1">
             {tab("/", "Overview", "overview")}
             {tab("/events", "Events", "events")}
+            {tab("/analytics", "Analytics", "analytics")}
           </nav>
         </div>
 

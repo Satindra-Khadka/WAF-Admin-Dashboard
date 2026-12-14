@@ -5,6 +5,7 @@ export const RANGES = {
   "1h": { label: "Last hour", window: "1 hour", bucket: "1 minute" },
   "24h": { label: "Last 24 hours", window: "24 hours", bucket: "30 minutes" },
   "7d": { label: "Last 7 days", window: "7 days", bucket: "6 hours" },
+  "30d": { label: "Last 30 days", window: "30 days", bucket: "1 day" },
 } as const;
 
 export type RangeKey = keyof typeof RANGES;
@@ -266,4 +267,109 @@ export async function getAlerts(): Promise<Alert[]> {
   }
 
   return alerts;
+}
+
+export const DECISIONS = ["allow", "block", "monitor"];
+export const EXPORT_LIMIT = 100000;
+
+export type EventRow = {
+  id: number; occurred_at: Date; type_code: string; type_label: string;
+  decision: string | null; http_method: string | null; path: string | null;
+  processing_ms: number; anomaly_score: number | null;
+};
+
+// Request types over time: one column per type code, ready for a stacked chart
+export async function getTypeSeries(range: RangeKey) {
+  const { window, bucket } = RANGES[range];
+  const { rows } = await pool.query(
+    `SELECT date_bin($2::interval, occurred_at, TIMESTAMPTZ '2000-01-01') AS bucket,
+            type_code, count(*)::int AS n
+     FROM events_enriched
+     WHERE occurred_at >= now() - $1::interval
+     GROUP BY 1, 2 ORDER BY 1`,
+    [window, bucket]
+  );
+  const byBucket = new Map<string, Record<string, number | string>>();
+  for (const r of rows) {
+    const key = (r.bucket as Date).toISOString();
+    const row = byBucket.get(key) ?? { bucket: key };
+    row[r.type_code as string] = r.n as number;
+    byBucket.set(key, row);
+  }
+  return [...byBucket.values()];
+}
+
+// How many requests fall into each detection-time level (thresholds from lib/latency.ts)
+export async function getLatencyDistribution(range: RangeKey) {
+  const { rows } = await pool.query(
+    `SELECT count(*) FILTER (WHERE processing_ms < $2)::int AS fast,
+            count(*) FILTER (WHERE processing_ms >= $2 AND processing_ms < $3)::int AS normal,
+            count(*) FILTER (WHERE processing_ms >= $3 AND processing_ms < $4)::int AS slow,
+            count(*) FILTER (WHERE processing_ms >= $4)::int AS critical
+     FROM request_events
+     WHERE occurred_at >= now() - $1::interval`,
+    [RANGES[range].window, LATENCY.fastMs, LATENCY.normalMs, LATENCY.slowMs]
+  );
+  const r = rows[0] as { fast: number; normal: number; slow: number; critical: number };
+  return [
+    { level: "fast", label: `Fast (<${LATENCY.fastMs} ms)`, count: r.fast },
+    { level: "normal", label: `Normal (${LATENCY.fastMs}-${LATENCY.normalMs})`, count: r.normal },
+    { level: "slow", label: `Slow (${LATENCY.normalMs}-${LATENCY.slowMs})`, count: r.slow },
+    { level: "critical", label: `Critical (${LATENCY.slowMs}+)`, count: r.critical },
+  ];
+}
+
+export async function getDecisionSplit(range: RangeKey) {
+  const { rows } = await pool.query(
+    `SELECT coalesce(decision::text, 'unknown') AS decision, count(*)::int AS n
+     FROM request_events
+     WHERE occurred_at >= now() - $1::interval
+     GROUP BY 1 ORDER BY n DESC`,
+    [RANGES[range].window]
+  );
+  return rows as { decision: string; n: number }[];
+}
+
+export async function getTopTargets(range: RangeKey) {
+  const { rows } = await pool.query(
+    `SELECT coalesce(path, '(unknown)') AS path,
+            count(*)::int AS n,
+            count(*) FILTER (WHERE decision = 'block')::int AS blocked
+     FROM events_enriched
+     WHERE is_threat AND occurred_at >= now() - $1::interval
+     GROUP BY 1 ORDER BY n DESC LIMIT 8`,
+    [RANGES[range].window]
+  );
+  return rows as { path: string; n: number; blocked: number }[];
+}
+
+// Rows for CSV/JSON download (same filters as the events page, capped)
+export async function getEventsForExport(f: {
+  range: RangeKey;
+  type?: string;
+  decision?: string;
+}) {
+  const params: unknown[] = [RANGES[f.range].window];
+  const where = ["occurred_at >= now() - $1::interval"];
+
+  if (f.type) {
+    params.push(f.type);
+    where.push(`type_code = $${params.length}`);
+  }
+  if (f.decision) {
+    params.push(f.decision);
+    where.push(`decision = $${params.length}::request_decision`);
+  }
+  params.push(EXPORT_LIMIT);
+
+  const { rows } = await pool.query(
+    `SELECT id, occurred_at, type_code, type_label, decision,
+            http_method, path, processing_ms, anomaly_score
+     FROM events_enriched
+     WHERE ${where.join(" AND ")}
+     ORDER BY occurred_at DESC, id DESC
+     LIMIT $${params.length}`,
+    params
+  );
+  return rows as EventRow[];
 }
