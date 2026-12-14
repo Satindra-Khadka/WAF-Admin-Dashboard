@@ -2,9 +2,9 @@
 
 import bcrypt from "bcryptjs";
 import { redirect } from "next/navigation";
+import { audit, getLockout } from "@/lib/audit";
 import { pool } from "@/lib/db";
-import { checkLimit, clearFailures, recordFailure } from "@/lib/rate-limit";
-import { createSession, destroySession } from "@/lib/session";
+import { createSession, destroySession, getSession } from "@/lib/session";
 
 export type LoginState = { error?: string; username?: string } | undefined;
 
@@ -21,31 +21,33 @@ export async function login(_prev: LoginState, formData: FormData): Promise<Logi
   }
 
   const key = username.toLowerCase();
-  const limit = checkLimit(key);
-  if (limit.limited) {
+  const lock = await getLockout(key);
+  if (lock.locked) {
     return {
-      error: `Too many failed attempts. Try again in ${limit.retryAfterMin} min.`,
+      error: `Too many failed attempts. Try again in ${lock.retryAfterMin} min.`,
       username,
     };
   }
 
   const { rows } = await pool.query(
-    "SELECT password_hash FROM admin_users WHERE username = $1",
+    "SELECT username, password_hash FROM admin_users WHERE username = $1",
     [username]
   );
   const ok = await bcrypt.compare(password, rows[0]?.password_hash ?? DUMMY_HASH);
 
   if (!rows[0] || !ok) {
-    recordFailure(key);
+    await audit("login_failed", key);
     return { error: "Invalid username or password", username };
   }
 
-  clearFailures(key);
-  await createSession(username);
+  await audit("login_success", key);
+  await createSession(rows[0].username);
   redirect("/");
 }
 
 export async function logout() {
+  const session = await getSession();
+  if (session) await audit("logout", session.username.toLowerCase());
   await destroySession();
   redirect("/login");
 }

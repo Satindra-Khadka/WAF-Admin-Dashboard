@@ -6,6 +6,7 @@ const nextConfig: NextConfig = {
     agentFeedback: true,
   },
   cacheComponents: false,
+  poweredByHeader: false,
   turbopack: {
     rules: {
       "*.css": {

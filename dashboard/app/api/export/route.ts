@@ -3,6 +3,8 @@ import {
 } from "@/lib/queries";
 import { getSession } from "@/lib/session";
 
+import { audit } from "@/lib/audit";
+
 // CSV cell escaping, plus protection against formula injection:
 // a text cell starting with = + - @ (or tab/CR) can run as a formula in Excel.
 function csvCell(value: unknown): string {
@@ -32,6 +34,12 @@ export async function GET(request: Request) {
   const format = sp.get("format") === "json" ? "json" : "csv";
 
   const rows = await getEventsForExport({ range, type, decision });
+
+  await audit(
+    "export",
+    session.username.toLowerCase(),
+    '${format} range=${range} type=${type ?? "all"} decision=${decision ?? "all"} rows=${rows.length}'
+  );
 
   const stamp = new Date().toISOString().slice(0, 10);
   const filename = `waf-telemetry-${range}-${stamp}.${format}`;

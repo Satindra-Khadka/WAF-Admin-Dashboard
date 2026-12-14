@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { logout } from "@/app/login/actions";
 
-type Active = "overview" | "events" | "analytics";
+type Active = "overview" | "events" | "analytics" | "audit" | "account";
 
 export default function Header({ username, active }: { username: string; active: Active }) {
   const tab = (href: string, label: string, key: Active) => (
@@ -32,14 +32,18 @@ export default function Header({ username, active }: { username: string; active:
             {tab("/", "Overview", "overview")}
             {tab("/events", "Events", "events")}
             {tab("/analytics", "Analytics", "analytics")}
+            {tab("/audit", "Audit", "audit")}
           </nav>
         </div>
 
-        <form action={logout}>
-          <button className="rounded-md border border-zinc-200 px-3 py-1 text-sm text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900">
-            Sign out ({username})
-          </button>
-        </form>
+        <div className="flex items-center gap-2">
+          {tab("/account", username, "account")}
+          <form action={logout}>
+            <button className="rounded-md border border-zinc-200 px-3 py-1 text-sm text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900">
+              Sign out
+            </button>
+          </form>
+        </div>
       </div>
     </header>
   );

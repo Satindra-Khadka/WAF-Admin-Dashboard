@@ -1,6 +1,7 @@
 import { SignJWT, jwtVerify } from "jose";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
+import { pool } from "@/lib/db";
 
 const secret = process.env.SESSION_SECRET;
 if (!secret || secret.length < 32) {
@@ -32,9 +33,19 @@ export async function getSession() {
   if (!token) return null;
   try {
     const { payload } = await jwtVerify(token, key, { algorithms: ["HS256"] });
-    return typeof payload.sub === "string" ? { username: payload.sub } : null;
+    if (typeof payload.sub !== "string" || typeof payload.iat !== "number") return null;
+
+    // The account must still exist, and the session must be newer than the last password change
+    const { rows } = await pool.query(
+      "SELECT password_changed_at FROM admin_users WHERE username = $1",
+      [payload.sub]
+    );
+    if (!rows[0]) return null;
+    if (payload.iat < Math.floor(rows[0].password_changed_at.getTime() / 1000)) return null;
+
+    return { username: payload.sub };
   } catch {
-    return null;
+    return null; // any error means "not signed in"
   }
 }
 
