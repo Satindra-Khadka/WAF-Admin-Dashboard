@@ -4,30 +4,42 @@ import Header from "@/components/Header";
 import {
   DecisionDonut, LatencyDistributionChart, TypeSeriesChart,
 } from "@/components/Charts";
+import Heatmap from "@/components/Heatmap";
+import PeriodPicker from "@/components/PeriodPicker";
 import { Card } from "@/components/ui";
 import {
-  RANGES, getDecisionSplit, getLatencyDistribution, getTopTargets,
-  getTypeSeries, getTypes, parseRange,
+  getDecisionSplit, getHeatmap, getLatencyDistribution, getTopTargets,
+  getTypeSeries, getTypes, periodParams, resolvePeriod,
 } from "@/lib/queries";
 import { requireAdmin } from "@/lib/session";
 
 const btn =
   "rounded-md border border-zinc-300 px-3 py-1.5 text-sm hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-900";
+const pill = (active: boolean) =>
+  `rounded-md px-3 py-1 text-sm ${
+    active
+      ? "bg-zinc-900 text-white dark:bg-white dark:text-black"
+      : "border border-zinc-300 text-zinc-600 dark:border-zinc-700 dark:text-zinc-400"
+  }`;
 
 export default async function AnalyticsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ range?: string }>;
+  searchParams: Promise<{ range?: string; from?: string; to?: string; metric?: string }>;
 }) {
   const session = await requireAdmin();
-  const range = parseRange((await searchParams).range);
+  const sp = await searchParams;
+  const period = resolvePeriod(sp);
+  const threatsOnly = sp.metric === "threats";
+  const q = periodParams(period);
 
-  const [typeSeries, types, latency, decisions, targets] = await Promise.all([
-    getTypeSeries(range),
+  const [typeSeries, types, latency, decisions, targets, heat] = await Promise.all([
+    getTypeSeries(period),
     getTypes(),
-    getLatencyDistribution(range),
-    getDecisionSplit(range),
-    getTopTargets(range),
+    getLatencyDistribution(period),
+    getDecisionSplit(period),
+    getTopTargets(period),
+    getHeatmap(period, threatsOnly),
   ]);
 
   return (
@@ -37,35 +49,26 @@ export default async function AnalyticsPage({
 
       <main className="mx-auto max-w-7xl space-y-6 px-6 py-8">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <nav className="flex w-fit gap-1 rounded-lg border border-zinc-200 p-1 text-sm dark:border-zinc-800">
-            {Object.entries(RANGES).map(([key, r]) => (
-              <Link
-                key={key}
-                href={`/analytics?range=${key}`}
-                title={r.label}
-                className={`rounded-md px-3 py-1 ${
-                  key === range
-                    ? "bg-zinc-900 text-white dark:bg-white dark:text-black"
-                    : "text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-900"
-                }`}
-              >
-                {key}
-              </Link>
-            ))}
-          </nav>
-
+          <PeriodPicker period={period} basePath="/analytics" />
           <div className="flex gap-2">
-            <a href={`/api/export?format=csv&range=${range}`} className={btn}>
-              Download CSV
-            </a>
-            <a href={`/api/export?format=json&range=${range}`} className={btn}>
-              Download JSON
-            </a>
+            <a href={`/api/export?format=csv&${q}`} className={btn}>Download CSV</a>
+            <a href={`/api/export?format=json&${q}`} className={btn}>Download JSON</a>
           </div>
         </div>
+        <p className="-mt-3 text-xs text-zinc-500">Showing: {period.label}</p>
 
         <Card title="Requests by type over time">
           <TypeSeriesChart data={typeSeries} types={types} />
+        </Card>
+
+        <Card title="Activity by weekday and hour (UTC)">
+          <div className="mb-4 flex gap-2">
+            <Link href={`/analytics?${q}`} className={pill(!threatsOnly)}>All traffic</Link>
+            <Link href={`/analytics?${q}&metric=threats`} className={pill(threatsOnly)}>
+              Threats only
+            </Link>
+          </div>
+          <Heatmap grid={heat} color={threatsOnly ? "239, 68, 68" : "59, 130, 246"} />
         </Card>
 
         <section className="grid gap-4 lg:grid-cols-2">

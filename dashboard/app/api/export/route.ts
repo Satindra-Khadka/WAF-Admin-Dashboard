@@ -1,9 +1,8 @@
+import { audit } from "@/lib/audit";
 import {
-  DECISIONS, getEventsForExport, getTypes, parseRange, EXPORT_LIMIT,
+  DECISIONS, EXPORT_LIMIT, getEventsForExport, getTypes, resolvePeriod,
 } from "@/lib/queries";
 import { getSession } from "@/lib/session";
-
-import { audit } from "@/lib/audit";
 
 // CSV cell escaping, plus protection against formula injection:
 // a text cell starting with = + - @ (or tab/CR) can run as a formula in Excel.
@@ -26,26 +25,36 @@ export async function GET(request: Request) {
 
   const sp = new URL(request.url).searchParams;
 
-  // Never trust the URL: every filter is checked against a known list
-  const range = parseRange(sp.get("range") ?? undefined);
+  // Never trust the URL: the period and every filter are validated
+  const period = resolvePeriod({
+    range: sp.get("range") ?? undefined,
+    from: sp.get("from") ?? undefined,
+    to: sp.get("to") ?? undefined,
+  });
   const types = await getTypes();
   const type = types.find((t) => t.code === sp.get("type"))?.code;
   const decision = DECISIONS.find((d) => d === sp.get("decision"));
   const format = sp.get("format") === "json" ? "json" : "csv";
 
-  const rows = await getEventsForExport({ range, type, decision });
+  const rows = await getEventsForExport({ period, type, decision });
 
   await audit(
     "export",
     session.username.toLowerCase(),
-    '${format} range=${range} type=${type ?? "all"} decision=${decision ?? "all"} rows=${rows.length}'
+    `${format} ${period.label} type=${type ?? "all"} decision=${decision ?? "all"} rows=${rows.length}`
   );
 
+  const first = period.from.toISOString().slice(0, 10);
+  const last = new Date(period.to.getTime() - 1).toISOString().slice(0, 10);
   const stamp = new Date().toISOString().slice(0, 10);
-  const filename = `waf-telemetry-${range}-${stamp}.${format}`;
+  const base =
+    period.key === "custom"
+      ? `waf-telemetry-${first}_to_${last}`
+      : `waf-telemetry-${period.key}-${stamp}`;
+
   const headers: Record<string, string> = {
     "Cache-Control": "no-store",
-    "Content-Disposition": `attachment; filename="${filename}"`,
+    "Content-Disposition": `attachment; filename="${base}.${format}"`,
     "X-Truncated": rows.length >= EXPORT_LIMIT ? "true" : "false",
   };
 

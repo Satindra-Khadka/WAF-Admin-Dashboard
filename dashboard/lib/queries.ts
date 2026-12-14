@@ -1,33 +1,99 @@
 import { pool } from "@/lib/db";
 import { LATENCY } from "@/lib/latency";
 
+// ---------- Periods ----------
+
+const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
+export const MAX_SPAN_DAYS = 366;
+
 export const RANGES = {
-  "1h": { label: "Last hour", window: "1 hour", bucket: "1 minute" },
-  "24h": { label: "Last 24 hours", window: "24 hours", bucket: "30 minutes" },
-  "7d": { label: "Last 7 days", window: "7 days", bucket: "6 hours" },
-  "30d": { label: "Last 30 days", window: "30 days", bucket: "1 day" },
+  "1h": { label: "Last hour", ms: HOUR_MS },
+  "24h": { label: "Last 24 hours", ms: DAY_MS },
+  "7d": { label: "Last 7 days", ms: 7 * DAY_MS },
+  "30d": { label: "Last 30 days", ms: 30 * DAY_MS },
 } as const;
 
 export type RangeKey = keyof typeof RANGES;
 
-export function parseRange(value?: string): RangeKey {
-  return value && Object.hasOwn(RANGES, value) ? (value as RangeKey) : "24h";
+export type Period = {
+  key: RangeKey | "custom";
+  label: string;
+  from: Date; // inclusive
+  to: Date; // exclusive
+  bucket: string; // chart bucket size (Postgres interval)
+};
+
+function bucketFor(spanMs: number): string {
+  if (spanMs <= 3 * HOUR_MS) return "1 minute";
+  if (spanMs <= 36 * HOUR_MS) return "30 minutes";
+  if (spanMs <= 10 * DAY_MS) return "6 hours";
+  return "1 day";
 }
 
-export async function getKpis(range: RangeKey) {
+function parseDay(value?: string): Date | null {
+  if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const d = new Date(`${value}T00:00:00Z`);
+  // Rejects impossible dates such as 2026-02-31, which JS would silently roll over
+  return Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== value ? null : d;
+}
+
+// Turns URL parameters into a validated period. Anything invalid falls back to 24h.
+export function resolvePeriod(sp: { range?: string; from?: string; to?: string }): Period {
+  const from = parseDay(sp.from);
+  const last = parseDay(sp.to);
+  if (from && last && from <= last) {
+    const to = new Date(last.getTime() + DAY_MS); // the end date itself is included
+    const span = to.getTime() - from.getTime();
+    if (span <= MAX_SPAN_DAYS * DAY_MS) {
+      return {
+        key: "custom",
+        label: `${sp.from} to ${sp.to} (UTC)`,
+        from,
+        to,
+        bucket: bucketFor(span),
+      };
+    }
+  }
+
+  const key: RangeKey =
+    sp.range && Object.hasOwn(RANGES, sp.range) ? (sp.range as RangeKey) : "24h";
+  const now = Date.now();
+  const span = RANGES[key].ms;
+  return {
+    key,
+    label: RANGES[key].label,
+    from: new Date(now - span),
+    to: new Date(now),
+    bucket: bucketFor(span),
+  };
+}
+
+// URL parameters that reproduce a period (for links and export URLs)
+export function periodParams(p: Period): string {
+  if (p.key !== "custom") return `range=${p.key}`;
+  const from = p.from.toISOString().slice(0, 10);
+  const to = new Date(p.to.getTime() - DAY_MS).toISOString().slice(0, 10);
+  return `from=${from}&to=${to}`;
+}
+
+// ---------- Overview ----------
+
+export async function getKpis(p: Period) {
+  const span = p.to.getTime() - p.from.getTime();
+  const prevFrom = new Date(p.from.getTime() - span);
   const { rows } = await pool.query(
-    `WITH w AS (SELECT $1::interval AS span)
-     SELECT
-       count(*) FILTER (WHERE occurred_at >= now() - span)::int AS total,
-       count(*) FILTER (WHERE occurred_at >= now() - span AND decision = 'block')::int AS blocked,
-       count(*) FILTER (WHERE occurred_at >= now() - span AND is_threat)::int AS threats,
-       coalesce(avg(processing_ms) FILTER (WHERE occurred_at >= now() - span), 0)::float AS avg_ms,
+    `SELECT
+       count(*) FILTER (WHERE occurred_at >= $2)::int AS total,
+       count(*) FILTER (WHERE occurred_at >= $2 AND decision = 'block')::int AS blocked,
+       count(*) FILTER (WHERE occurred_at >= $2 AND is_threat)::int AS threats,
+       coalesce(avg(processing_ms) FILTER (WHERE occurred_at >= $2), 0)::float AS avg_ms,
        coalesce(percentile_cont(0.95) WITHIN GROUP (ORDER BY processing_ms)
-                FILTER (WHERE occurred_at >= now() - span), 0)::float AS p95_ms,
-       count(*) FILTER (WHERE occurred_at < now() - span)::int AS prev_total
-     FROM events_enriched, w
-     WHERE occurred_at >= now() - 2 * span`,
-    [RANGES[range].window]
+                FILTER (WHERE occurred_at >= $2), 0)::float AS p95_ms,
+       count(*) FILTER (WHERE occurred_at < $2)::int AS prev_total
+     FROM events_enriched
+     WHERE occurred_at >= $1 AND occurred_at < $3`,
+    [prevFrom, p.from, p.to]
   );
   return rows[0] as {
     total: number; blocked: number; threats: number;
@@ -35,16 +101,15 @@ export async function getKpis(range: RangeKey) {
   };
 }
 
-export async function getTrafficSeries(range: RangeKey) {
-  const { window, bucket } = RANGES[range];
+export async function getTrafficSeries(p: Period) {
   const { rows } = await pool.query(
-    `SELECT date_bin($2::interval, occurred_at, TIMESTAMPTZ '2000-01-01') AS bucket,
+    `SELECT date_bin($3::interval, occurred_at, TIMESTAMPTZ '2000-01-01') AS bucket,
             count(*) FILTER (WHERE decision = 'block')::int AS blocked,
             count(*) FILTER (WHERE decision IS DISTINCT FROM 'block')::int AS allowed
      FROM request_events
-     WHERE occurred_at >= now() - $1::interval
+     WHERE occurred_at >= $1 AND occurred_at < $2
      GROUP BY 1 ORDER BY 1`,
-    [window, bucket]
+    [p.from, p.to, p.bucket]
   );
   return rows.map((r) => ({
     bucket: (r.bucket as Date).toISOString(),
@@ -53,16 +118,15 @@ export async function getTrafficSeries(range: RangeKey) {
   }));
 }
 
-export async function getLatencySeries(range: RangeKey) {
-  const { window, bucket } = RANGES[range];
+export async function getLatencySeries(p: Period) {
   const { rows } = await pool.query(
-    `SELECT date_bin($2::interval, occurred_at, TIMESTAMPTZ '2000-01-01') AS bucket,
+    `SELECT date_bin($3::interval, occurred_at, TIMESTAMPTZ '2000-01-01') AS bucket,
             round(avg(processing_ms)::numeric, 2)::float AS avg_ms,
             round((percentile_cont(0.95) WITHIN GROUP (ORDER BY processing_ms))::numeric, 2)::float AS p95_ms
      FROM request_events
-     WHERE occurred_at >= now() - $1::interval
+     WHERE occurred_at >= $1 AND occurred_at < $2
      GROUP BY 1 ORDER BY 1`,
-    [window, bucket]
+    [p.from, p.to, p.bucket]
   );
   return rows.map((r) => ({
     bucket: (r.bucket as Date).toISOString(),
@@ -71,25 +135,25 @@ export async function getLatencySeries(range: RangeKey) {
   }));
 }
 
-export async function getTypeBreakdown(range: RangeKey) {
+export async function getTypeBreakdown(p: Period) {
   const { rows } = await pool.query(
     `SELECT type_code, type_label, count(*)::int AS n
      FROM events_enriched
-     WHERE occurred_at >= now() - $1::interval
+     WHERE occurred_at >= $1 AND occurred_at < $2
      GROUP BY type_code, type_label ORDER BY n DESC`,
-    [RANGES[range].window]
+    [p.from, p.to]
   );
   return rows as { type_code: string; type_label: string; n: number }[];
 }
 
-export async function getRecentThreats(range: RangeKey) {
+export async function getRecentThreats(p: Period) {
   const { rows } = await pool.query(
     `SELECT id, occurred_at, type_code, type_label, decision,
             http_method, path, processing_ms, anomaly_score
      FROM events_enriched
-     WHERE is_threat AND occurred_at >= now() - $1::interval
+     WHERE is_threat AND occurred_at >= $1 AND occurred_at < $2
      ORDER BY occurred_at DESC LIMIT 10`,
-    [RANGES[range].window]
+    [p.from, p.to]
   );
   return rows as {
     id: number; occurred_at: Date; type_code: string; type_label: string;
@@ -98,7 +162,17 @@ export async function getRecentThreats(range: RangeKey) {
   }[];
 }
 
+// ---------- Events page and export ----------
+
 export const PAGE_SIZE = 25;
+export const DECISIONS = ["allow", "block", "monitor"];
+export const EXPORT_LIMIT = 100000;
+
+export type EventRow = {
+  id: number; occurred_at: Date; type_code: string; type_label: string;
+  decision: string | null; http_method: string | null; path: string | null;
+  processing_ms: number; anomaly_score: number | null;
+};
 
 export async function getTypes() {
   const { rows } = await pool.query(
@@ -108,13 +182,13 @@ export async function getTypes() {
 }
 
 export async function getEvents(f: {
-  range: RangeKey;
+  period: Period;
   type?: string;
   decision?: string;
   page: number;
 }) {
-  const params: unknown[] = [RANGES[f.range].window];
-  const where = ["occurred_at >= now() - $1::interval"];
+  const params: unknown[] = [f.period.from, f.period.to];
+  const where = ["occurred_at >= $1", "occurred_at < $2"];
 
   if (f.type) {
     params.push(f.type);
@@ -143,15 +217,123 @@ export async function getEvents(f: {
     [...params, PAGE_SIZE, (f.page - 1) * PAGE_SIZE]
   );
 
-  return {
-    total,
-    rows: rows as {
-      id: number; occurred_at: Date; type_code: string; type_label: string;
-      decision: string | null; http_method: string | null; path: string | null;
-      processing_ms: number; anomaly_score: number | null;
-    }[],
-  };
+  return { total, rows: rows as EventRow[] };
 }
+
+export async function getEventsForExport(f: {
+  period: Period;
+  type?: string;
+  decision?: string;
+}) {
+  const params: unknown[] = [f.period.from, f.period.to];
+  const where = ["occurred_at >= $1", "occurred_at < $2"];
+
+  if (f.type) {
+    params.push(f.type);
+    where.push(`type_code = $${params.length}`);
+  }
+  if (f.decision) {
+    params.push(f.decision);
+    where.push(`decision = $${params.length}::request_decision`);
+  }
+  params.push(EXPORT_LIMIT);
+
+  const { rows } = await pool.query(
+    `SELECT id, occurred_at, type_code, type_label, decision,
+            http_method, path, processing_ms, anomaly_score
+     FROM events_enriched
+     WHERE ${where.join(" AND ")}
+     ORDER BY occurred_at DESC, id DESC
+     LIMIT $${params.length}`,
+    params
+  );
+  return rows as EventRow[];
+}
+
+// ---------- Analytics ----------
+
+// Request types over time: one column per type code, ready for a stacked chart
+export async function getTypeSeries(p: Period) {
+  const { rows } = await pool.query(
+    `SELECT date_bin($3::interval, occurred_at, TIMESTAMPTZ '2000-01-01') AS bucket,
+            type_code, count(*)::int AS n
+     FROM events_enriched
+     WHERE occurred_at >= $1 AND occurred_at < $2
+     GROUP BY 1, 2 ORDER BY 1`,
+    [p.from, p.to, p.bucket]
+  );
+  const byBucket = new Map<string, Record<string, number | string>>();
+  for (const r of rows) {
+    const key = (r.bucket as Date).toISOString();
+    const row = byBucket.get(key) ?? { bucket: key };
+    row[r.type_code as string] = r.n as number;
+    byBucket.set(key, row);
+  }
+  return [...byBucket.values()];
+}
+
+// How many requests fall into each detection-time level (thresholds from lib/latency.ts)
+export async function getLatencyDistribution(p: Period) {
+  const { rows } = await pool.query(
+    `SELECT count(*) FILTER (WHERE processing_ms < $3)::int AS fast,
+            count(*) FILTER (WHERE processing_ms >= $3 AND processing_ms < $4)::int AS normal,
+            count(*) FILTER (WHERE processing_ms >= $4 AND processing_ms < $5)::int AS slow,
+            count(*) FILTER (WHERE processing_ms >= $5)::int AS critical
+     FROM request_events
+     WHERE occurred_at >= $1 AND occurred_at < $2`,
+    [p.from, p.to, LATENCY.fastMs, LATENCY.normalMs, LATENCY.slowMs]
+  );
+  const r = rows[0] as { fast: number; normal: number; slow: number; critical: number };
+  return [
+    { level: "fast", label: `Fast (<${LATENCY.fastMs} ms)`, count: r.fast },
+    { level: "normal", label: `Normal (${LATENCY.fastMs}-${LATENCY.normalMs})`, count: r.normal },
+    { level: "slow", label: `Slow (${LATENCY.normalMs}-${LATENCY.slowMs})`, count: r.slow },
+    { level: "critical", label: `Critical (${LATENCY.slowMs}+)`, count: r.critical },
+  ];
+}
+
+export async function getDecisionSplit(p: Period) {
+  const { rows } = await pool.query(
+    `SELECT coalesce(decision::text, 'unknown') AS decision, count(*)::int AS n
+     FROM request_events
+     WHERE occurred_at >= $1 AND occurred_at < $2
+     GROUP BY 1 ORDER BY n DESC`,
+    [p.from, p.to]
+  );
+  return rows as { decision: string; n: number }[];
+}
+
+export async function getTopTargets(p: Period) {
+  const { rows } = await pool.query(
+    `SELECT coalesce(path, '(unknown)') AS path,
+            count(*)::int AS n,
+            count(*) FILTER (WHERE decision = 'block')::int AS blocked
+     FROM events_enriched
+     WHERE is_threat AND occurred_at >= $1 AND occurred_at < $2
+     GROUP BY 1 ORDER BY n DESC LIMIT 8`,
+    [p.from, p.to]
+  );
+  return rows as { path: string; n: number; blocked: number }[];
+}
+
+// Weekday x hour grid in UTC: grid[0] is Monday, grid[6] is Sunday
+export async function getHeatmap(p: Period, threatsOnly: boolean) {
+  const { rows } = await pool.query(
+    `SELECT extract(isodow FROM occurred_at AT TIME ZONE 'UTC')::int AS dow,
+            extract(hour   FROM occurred_at AT TIME ZONE 'UTC')::int AS hour,
+            count(*)::int AS n
+     FROM events_enriched
+     WHERE occurred_at >= $1 AND occurred_at < $2
+       AND ($3::boolean = false OR is_threat)
+     GROUP BY 1, 2`,
+    [p.from, p.to, threatsOnly]
+  );
+  const grid = Array.from({ length: 7 }, () => Array<number>(24).fill(0));
+  for (const r of rows) grid[(r.dow as number) - 1][r.hour as number] = r.n as number;
+  return grid;
+}
+
+// ---------- Alerts (fixed recent windows, independent of the selected period) ----------
 
 export type Alert = { level: "critical" | "warning"; title: string; detail: string };
 
@@ -267,109 +449,4 @@ export async function getAlerts(): Promise<Alert[]> {
   }
 
   return alerts;
-}
-
-export const DECISIONS = ["allow", "block", "monitor"];
-export const EXPORT_LIMIT = 100000;
-
-export type EventRow = {
-  id: number; occurred_at: Date; type_code: string; type_label: string;
-  decision: string | null; http_method: string | null; path: string | null;
-  processing_ms: number; anomaly_score: number | null;
-};
-
-// Request types over time: one column per type code, ready for a stacked chart
-export async function getTypeSeries(range: RangeKey) {
-  const { window, bucket } = RANGES[range];
-  const { rows } = await pool.query(
-    `SELECT date_bin($2::interval, occurred_at, TIMESTAMPTZ '2000-01-01') AS bucket,
-            type_code, count(*)::int AS n
-     FROM events_enriched
-     WHERE occurred_at >= now() - $1::interval
-     GROUP BY 1, 2 ORDER BY 1`,
-    [window, bucket]
-  );
-  const byBucket = new Map<string, Record<string, number | string>>();
-  for (const r of rows) {
-    const key = (r.bucket as Date).toISOString();
-    const row = byBucket.get(key) ?? { bucket: key };
-    row[r.type_code as string] = r.n as number;
-    byBucket.set(key, row);
-  }
-  return [...byBucket.values()];
-}
-
-// How many requests fall into each detection-time level (thresholds from lib/latency.ts)
-export async function getLatencyDistribution(range: RangeKey) {
-  const { rows } = await pool.query(
-    `SELECT count(*) FILTER (WHERE processing_ms < $2)::int AS fast,
-            count(*) FILTER (WHERE processing_ms >= $2 AND processing_ms < $3)::int AS normal,
-            count(*) FILTER (WHERE processing_ms >= $3 AND processing_ms < $4)::int AS slow,
-            count(*) FILTER (WHERE processing_ms >= $4)::int AS critical
-     FROM request_events
-     WHERE occurred_at >= now() - $1::interval`,
-    [RANGES[range].window, LATENCY.fastMs, LATENCY.normalMs, LATENCY.slowMs]
-  );
-  const r = rows[0] as { fast: number; normal: number; slow: number; critical: number };
-  return [
-    { level: "fast", label: `Fast (<${LATENCY.fastMs} ms)`, count: r.fast },
-    { level: "normal", label: `Normal (${LATENCY.fastMs}-${LATENCY.normalMs})`, count: r.normal },
-    { level: "slow", label: `Slow (${LATENCY.normalMs}-${LATENCY.slowMs})`, count: r.slow },
-    { level: "critical", label: `Critical (${LATENCY.slowMs}+)`, count: r.critical },
-  ];
-}
-
-export async function getDecisionSplit(range: RangeKey) {
-  const { rows } = await pool.query(
-    `SELECT coalesce(decision::text, 'unknown') AS decision, count(*)::int AS n
-     FROM request_events
-     WHERE occurred_at >= now() - $1::interval
-     GROUP BY 1 ORDER BY n DESC`,
-    [RANGES[range].window]
-  );
-  return rows as { decision: string; n: number }[];
-}
-
-export async function getTopTargets(range: RangeKey) {
-  const { rows } = await pool.query(
-    `SELECT coalesce(path, '(unknown)') AS path,
-            count(*)::int AS n,
-            count(*) FILTER (WHERE decision = 'block')::int AS blocked
-     FROM events_enriched
-     WHERE is_threat AND occurred_at >= now() - $1::interval
-     GROUP BY 1 ORDER BY n DESC LIMIT 8`,
-    [RANGES[range].window]
-  );
-  return rows as { path: string; n: number; blocked: number }[];
-}
-
-// Rows for CSV/JSON download (same filters as the events page, capped)
-export async function getEventsForExport(f: {
-  range: RangeKey;
-  type?: string;
-  decision?: string;
-}) {
-  const params: unknown[] = [RANGES[f.range].window];
-  const where = ["occurred_at >= now() - $1::interval"];
-
-  if (f.type) {
-    params.push(f.type);
-    where.push(`type_code = $${params.length}`);
-  }
-  if (f.decision) {
-    params.push(f.decision);
-    where.push(`decision = $${params.length}::request_decision`);
-  }
-  params.push(EXPORT_LIMIT);
-
-  const { rows } = await pool.query(
-    `SELECT id, occurred_at, type_code, type_label, decision,
-            http_method, path, processing_ms, anomaly_score
-     FROM events_enriched
-     WHERE ${where.join(" AND ")}
-     ORDER BY occurred_at DESC, id DESC
-     LIMIT $${params.length}`,
-    params
-  );
-  return rows as EventRow[];
 }
